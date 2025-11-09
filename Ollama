@@ -1,0 +1,63 @@
+from flask import Flask, request, jsonify
+import cv2
+import numpy as np
+from ultralytics import YOLO
+import requests
+import base64
+import tempfile
+import os
+
+app = Flask(__name__)
+
+# YOLO model (use your socket/target model)
+yolo_model = YOLO("yolov8n.pt")
+
+OLLAMA_URL = "http://localhost:11434/api/generate"
+OLLAMA_MODEL = "gemma3:12b"
+
+@app.route("/upload", methods=["POST"])
+def upload():
+    if 'image' not in request.files:
+        return "No image uploaded", 400
+
+    # Decode image
+    img_bytes = request.files['image'].read()
+    img_array = np.frombuffer(img_bytes, np.uint8)
+    frame = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+
+    # YOLO detection
+    results = yolo_model(frame, verbose=False)
+    annotated_frame = results[0].plot()
+
+    # Encode annotated image for Ollama
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
+        cv2.imwrite(tmp.name, annotated_frame)
+        tmp_path = tmp.name
+
+    with open(tmp_path, "rb") as f:
+        b64_image = base64.b64encode(f.read()).decode("utf-8")
+    os.remove(tmp_path)
+
+    # Ask Ollama which direction to move
+    prompt = "Based on this image, which direction should the robot turn to reach the target? Reply with one word: left, right, forward, or stop."
+    payload = {
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "images": [b64_image]
+    }
+
+    try:
+        response = requests.post(OLLAMA_URL, json=payload, stream=True)
+        command = ""
+        for line in response.iter_lines():
+            if line:
+                command += line.decode("utf-8")
+    except Exception as e:
+        command = "stop"  # fail safe
+
+    # Return the command to the Pi
+    print(command.split(",")[2].split("\"")[3].lower())
+    return jsonify({"command":command.split(",")[2].split("\"")[3].lower()}), 200
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=1909)
