@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+venv/
+.env
+.env.*
+.envrc
+
+# model weights
+*.pt
+
+# OS
+.DS_Store
+
+# VS Code
+.vscode/
+
+# Temporary images
+received_images/
+processed_images/

@@ -10,12 +10,18 @@ from queue import Queue
 import json
 import requests
 from os import getenv
+import logging
+import tts
 
 app = Flask(__name__)
 UPLOAD_FOLDER = "received_images"
 PROCESSED_FOLDER = "processed_images"
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(PROCESSED_FOLDER, exist_ok=True)
+
+# Basic logging setup
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+logging.getLogger('urllib3').setLevel(logging.WARNING)
 
 # Global variables
 latest_image = None
@@ -29,6 +35,9 @@ command_queue = Queue()
 video_capture = None
 auto_capture_enabled = False
 auto_capture_thread = None
+# Hints thread
+hint_thread = None
+hint_stop_event = None
 
 # Initialize YOLO model
 def init_yolo():
@@ -46,15 +55,15 @@ def init_yolo():
         #     name='yolov8m_socket',
         #     exist_ok=True
         # )
-        print("YOLO model loaded successfully!")
+        logging.info("YOLO model loaded successfully!")
     except Exception as e:
-        print(f"Error loading YOLO model: {e}")
+        logging.exception(f"Error loading YOLO model: {e}")
         # You can download the model manually or use torch.hub
         try:
             import torch
             model = torch.hub.load('ultralytics/yolov5', 'yolov5s', pretrained=True)
         except Exception as e2:
-            print(f"Failed to load backup model: {e2}")
+            logging.exception(f"Failed to load backup model: {e2}")
 
 # Process image with YOLO
 def process_image_with_yolo(image_path):
@@ -126,6 +135,13 @@ def process_image_with_yolo(image_path):
             threading.Thread(target=send_movement_commands, args=(detections,)).start()
         except Exception as e:
             print(f"Error starting movement thread: {e}")
+
+        # Optionally speak detections using local TTS (enable with ENABLE_TTS=1)
+        try:
+            if getenv('ENABLE_TTS', 'false').lower() in ('1', 'true', 'yes'):
+                threading.Thread(target=tts.speak_detections, args=(detections,), daemon=True).start()
+        except Exception as e:
+            print(f"Error starting TTS thread: {e}")
         
         print(f"Processed image with {len(detections)} detections")
         return True
@@ -330,6 +346,38 @@ def auto_capture_stop():
     global auto_capture_enabled
     auto_capture_enabled = False
     return jsonify({'auto_capture': False})
+
+
+@app.route('/hints/start')
+def hints_start():
+    """Start periodic spoken hints (if TTS is enabled in the environment)."""
+    global hint_thread, hint_stop_event
+    if getenv('ENABLE_TTS', 'false').lower() not in ('1','true','yes'):
+        return jsonify({'error': 'TTS not enabled (set ENABLE_TTS=1)'}), 400
+
+    if hint_thread is not None and hint_thread.is_alive():
+        return jsonify({'hints': 'already running'})
+
+    hint_interval = int(getenv('HINT_INTERVAL', '300'))
+    hint_stop_event = threading.Event()
+    hint_thread = threading.Thread(target=tts.hint_loop, args=(hint_interval, hint_stop_event), daemon=True)
+    hint_thread.start()
+    return jsonify({'hints': f'started every {hint_interval} seconds'})
+
+
+@app.route('/hints/stop')
+def hints_stop():
+    """Stop periodic spoken hints."""
+    global hint_thread, hint_stop_event
+    if hint_thread is None:
+        return jsonify({'hints': 'not running'})
+    try:
+        hint_stop_event.set()
+        hint_thread = None
+        return jsonify({'hints': 'stopped'})
+    except Exception as e:
+        logging.exception('Error stopping hints')
+        return jsonify({'error': str(e)}), 500
 
 
 @app.route("/get_command")
@@ -635,7 +683,32 @@ def processed():
 def get_detections():
     return jsonify({"detections": latest_detections})
 
+
+@app.route('/health')
+def health():
+    """Simple health endpoint reporting basic status."""
+    try:
+        return jsonify({
+            'status': 'ok',
+            'model_loaded': model is not None,
+            'detections_cached': len(latest_detections) if latest_detections is not None else 0,
+            'tts_enabled': getenv('ENABLE_TTS', 'false').lower() in ('1','true','yes')
+        })
+    except Exception as e:
+        logging.exception('Health check error')
+        return jsonify({'status': 'error', 'error': str(e)}), 500
+
 if __name__ == "__main__":
     # Initialize YOLO model when starting the server
     init_yolo()
+    # Optionally start periodic hinting via TTS
+    try:
+        if getenv('ENABLE_HINTS', 'false').lower() in ('1','true','yes'):
+            hint_interval = int(getenv('HINT_INTERVAL', '300'))
+            hint_stop_event = threading.Event()
+            hint_thread = threading.Thread(target=tts.hint_loop, args=(hint_interval, hint_stop_event), daemon=True)
+            hint_thread.start()
+            logging.info(f"Started periodic hints every {hint_interval} seconds")
+    except Exception as e:
+        logging.exception(f"Failed to start hints thread: {e}")
     app.run(host="0.0.0.0", port=1909, debug=True)
